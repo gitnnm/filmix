@@ -1,0 +1,237 @@
+# GitHub Actions: распаковать FilmixiOS.zip → собрать IPA → артефакт для ESign
+#
+# Как использовать:
+# 1. В корне репозитория положи файл FilmixiOS.zip
+# 2. Этот файл сохрани как .github/workflows/build.yml
+# 3. (Опционально) для подписи добавь Secrets:
+#    - IOS_CERTIFICATE_BASE64   (p12 в base64)
+#    - IOS_CERTIFICATE_PASSWORD
+#    - IOS_PROVISION_BASE64     (mobileprovision в base64)
+#    - IOS_TEAM_ID
+#    - IOS_BUNDLE_ID            (например com.filmix.app)
+# 4. Actions → Run workflow → скачай artifact Filmix.ipa
+# 5. Установи через ESign (если IPA не подписан / ad-hoc — ESign переподпишет)
+
+name: Build Filmix IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "FilmixiOS.zip"
+      - ".github/workflows/build.yml"
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 45
+
+    env:
+      APP_NAME: Filmix
+      SCHEME: Filmix
+      BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID || 'com.filmix.app' }}
+      TEAM_ID: ${{ secrets.IOS_TEAM_ID || '' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check FilmixiOS.zip
+        run: |
+          if [ ! -f "FilmixiOS.zip" ]; then
+            echo "❌ В корне репозитория нет FilmixiOS.zip"
+            exit 1
+          fi
+          ls -lh FilmixiOS.zip
+
+      - name: Unzip project
+        run: |
+          rm -rf build_src
+          mkdir -p build_src
+          unzip -q FilmixiOS.zip -d build_src
+          # zip содержит папку FilmixiOS/ — переходим в неё
+          if [ -d build_src/FilmixiOS ]; then
+            mv build_src/FilmixiOS/* build_src/ 2>/dev/null || true
+            mv build_src/FilmixiOS/.* build_src/ 2>/dev/null || true
+            rmdir build_src/FilmixiOS 2>/dev/null || true
+          fi
+          echo "=== Содержимое после распаковки ==="
+          find build_src -maxdepth 3 -type f | head -50
+          ls -la build_src/
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_15.4.app/Contents/Developer || \
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: |
+          brew install xcodegen || true
+          which xcodegen
+          xcodegen --version
+
+      - name: Generate Xcode project
+        working-directory: build_src
+        run: |
+          if [ ! -f project.yml ]; then
+            echo "project.yml не найден — создаю минимальный"
+            cat > project.yml << 'EOF'
+          name: Filmix
+          options:
+            bundleIdPrefix: com.filmix
+            deploymentTarget:
+              iOS: "17.0"
+          settings:
+            base:
+              MARKETING_VERSION: "1.0.0"
+              CURRENT_PROJECT_VERSION: "1"
+              SWIFT_VERSION: "5.9"
+              GENERATE_INFOPLIST_FILE: false
+              INFOPLIST_FILE: Filmix/Info.plist
+              ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+              PRODUCT_BUNDLE_IDENTIFIER: com.filmix.app
+          targets:
+            Filmix:
+              type: application
+              platform: iOS
+              sources:
+                - path: Filmix
+              settings:
+                base:
+                  PRODUCT_NAME: Filmix
+                  PRODUCT_BUNDLE_IDENTIFIER: com.filmix.app
+                  INFOPLIST_FILE: Filmix/Info.plist
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+          schemes:
+            Filmix:
+              build:
+                targets:
+                  Filmix: all
+              archive:
+                config: Release
+          EOF
+          fi
+          xcodegen generate
+          ls -la *.xcodeproj
+
+      - name: Setup code signing (optional)
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          PROVISION_BASE64: ${{ secrets.IOS_PROVISION_BASE64 }}
+        run: |
+          if [ -z "$CERTIFICATE_BASE64" ] || [ -z "$PROVISION_BASE64" ]; then
+            echo "⚠️ Secrets для подписи не заданы — соберём без подписи (ESign переподпишет IPA)"
+            echo "SIGNING_ENABLED=false" >> $GITHUB_ENV
+            exit 0
+          fi
+
+          echo "SIGNING_ENABLED=true" >> $GITHUB_ENV
+          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          echo "$CERTIFICATE_BASE64" | base64 --decode > $RUNNER_TEMP/certificate.p12
+          security import $RUNNER_TEMP/certificate.p12 \
+            -P "$CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          echo "$PROVISION_BASE64" | base64 --decode > $RUNNER_TEMP/profile.mobileprovision
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" /dev/stdin <<< $(security cms -D -i $RUNNER_TEMP/profile.mobileprovision))
+          cp $RUNNER_TEMP/profile.mobileprovision ~/Library/MobileDevice/Provisioning\ Profiles/$PROFILE_UUID.mobileprovision
+          echo "PROVISION_UUID=$PROFILE_UUID" >> $GITHUB_ENV
+          echo "✅ Сертификат и профиль установлены (UUID: $PROFILE_UUID)"
+
+      - name: Build archive
+        working-directory: build_src
+        run: |
+          mkdir -p ../output
+
+          if [ "${SIGNING_ENABLED}" = "true" ]; then
+            xcodebuild archive \
+              -project Filmix.xcodeproj \
+              -scheme "$SCHEME" \
+              -configuration Release \
+              -archivePath ../output/Filmix.xcarchive \
+              -destination "generic/platform=iOS" \
+              CODE_SIGN_STYLE=Manual \
+              DEVELOPMENT_TEAM="$TEAM_ID" \
+              PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+              PROVISIONING_PROFILE_SPECIFIER="" \
+              CODE_SIGN_IDENTITY="iPhone Distribution" \
+              -allowProvisioningUpdates \
+              | xcpretty || true
+          else
+            # Без подписи — для последующей переподписи в ESign
+            xcodebuild archive \
+              -project Filmix.xcodeproj \
+              -scheme "$SCHEME" \
+              -configuration Release \
+              -archivePath ../output/Filmix.xcarchive \
+              -destination "generic/platform=iOS" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+              | xcpretty || true
+          fi
+
+          if [ ! -d ../output/Filmix.xcarchive ]; then
+            echo "❌ Archive не создан, пробуем обычный build + ручная упаковка"
+            xcodebuild build \
+              -project Filmix.xcodeproj \
+              -scheme "$SCHEME" \
+              -configuration Release \
+              -derivedDataPath ../output/DerivedData \
+              -destination "generic/platform=iOS" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID"
+          fi
+
+      - name: Package IPA
+        run: |
+          mkdir -p output/ipa/Payload
+
+          if [ -d output/Filmix.xcarchive/Products/Applications/Filmix.app ]; then
+            cp -r output/Filmix.xcarchive/Products/Applications/Filmix.app output/ipa/Payload/
+          else
+            APP_PATH=$(find output/DerivedData -name "Filmix.app" -type d | head -1)
+            if [ -z "$APP_PATH" ]; then
+              echo "❌ Filmix.app не найден"
+              find output -name "*.app" 2>/dev/null
+              exit 1
+            fi
+            cp -r "$APP_PATH" output/ipa/Payload/
+          fi
+
+          cd output/ipa
+          zip -qr ../Filmix.ipa Payload
+          cd ../..
+          ls -lh output/Filmix.ipa
+          echo "✅ IPA готов: output/Filmix.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Filmix-IPA
+          path: output/Filmix.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summary
+        run: |
+          echo "## Filmix IPA" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Подпись:** ${SIGNING_ENABLED}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Bundle ID:** $BUNDLE_ID" >> $GITHUB_STEP_SUMMARY
+          echo "- Скачай artifact **Filmix-IPA** и установи через **ESign** (переподпись)." >> $GITHUB_STEP_SUMMARY
